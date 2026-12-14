@@ -1,8 +1,8 @@
-[00:00] {CLK } CLIENT CONNECTED: team B1 from 127.0.0.1:58364 (pid 38890)
-[00:00] {CLK } CLIENT CONNECTED: dispatcher from 127.0.0.1:58362 (pid 38889)
-[00:00] {CLK } CLIENT CONNECTED: team B2 from 127.0.0.1:58374 (pid 38891)
-[00:00] {CLK } CLIENT CONNECTED: callers from 127.0.0.1:58390 (pid 38893)
-[00:00] {CLK } CLIENT CONNECTED: team B3 from 127.0.0.1:58400 (pid 38892)
+[00:00] {CLK } CLIENT CONNECTED: dispatcher from 127.0.0.1:42194 (pid 73237)
+[00:00] {CLK } CLIENT CONNECTED: team B1 from 127.0.0.1:54310 (pid 73238)
+[00:00] {CLK } CLIENT CONNECTED: team B2 from 127.0.0.1:46744 (pid 73239)
+[00:00] {CLK } CLIENT CONNECTED: team B3 from 127.0.0.1:45579 (pid 73240)
+[00:00] {CLK } CLIENT CONNECTED: callers from 127.0.0.1:42578 (pid 73241)
 [00:00] {CLK } SHIFT STARTED: districts=3 teams=3 calls=16; processes: clock, dispatcher, 3 teams, 1 callers client for all calls
 [00:00] {C001} CALL #001 ARRIVED: district=EAST (x=1, y=1) priority=3 spec=MEDIC service=20 min max_wait=30 min
 [00:00] {DSP } DISPATCH: CALL #001 priority=3 spec=MEDIC waited 0 min -> B2 (FASTEST strategy)
@@ -12,8 +12,8 @@
 [00:01] {B1  } B1 DEPARTED from BASE to NORTH for CALL #002, travel TIME=4 min
 [00:02] {C003} CALL #003 ARRIVED: district=BASE (x=3, y=3) priority=3 spec=MEDIC service=15 min max_wait=25 min
 [00:02] {DSP } SEARCH: no free MEDIC team can reach BASE; CALL #003 is queued (waiting calls: 1)
-[00:03] {B2  } B2 ARRIVED at EAST for CALL #001 (after 3 min of waiting)
 [00:03] {C004} CALL #004 ARRIVED: district=EAST (x=4, y=4) priority=3 spec=MEDIC service=10 min max_wait=20 min
+[00:03] {B2  } B2 ARRIVED at EAST for CALL #001 (after 3 min of waiting)
 [00:03] {B2  } B2 STARTED HELP on CALL #001, it will take 20 min
 [00:03] {DSP } SEARCH: no free MEDIC team can reach EAST; CALL #004 is queued (waiting calls: 2)
 [00:04] {C005} CALL #005 ARRIVED: district=NORTH (x=5, y=5) priority=1 spec=MEDIC service=10 min max_wait=40 min
@@ -51,9 +51,9 @@
 [00:26] {B2  } B2 DEPARTED from NORTH to NORTH for CALL #005, travel TIME=1 min
 [00:27] {B2  } B2 ARRIVED at NORTH for CALL #005 (after 23 min of waiting)
 [00:27] {B2  } B2 STARTED HELP on CALL #005, it will take 10 min
-[00:30] {C010} CALL #010 ARRIVED: district=EAST (x=1, y=2) priority=3 spec=MEDIC service=10 min max_wait=50 min
 [00:30] {B1  } CALL #002 HELP FINISHED by B1; total wait=4 min, service=25 min
 [00:30] {B1  } B1 RELEASED; returning to base BASE, TIME=4 min
+[00:30] {C010} CALL #010 ARRIVED: district=EAST (x=1, y=2) priority=3 spec=MEDIC service=10 min max_wait=50 min
 [00:30] {B3  } B3 RETURNED to base EAST and is AVAILABLE
 [00:30] {DSP } DISPATCH: CALL #007 priority=1 spec=FIRE waited 22 min -> B3 (FASTEST strategy)
 [00:30] {DSP } SEARCH: no free MEDIC team can reach EAST; CALL #010 is queued (waiting calls: 2)
@@ -70,8 +70,8 @@
 [00:37] {B2  } B2 DEPARTED from NORTH to EAST for CALL #010, travel TIME=3 min
 [00:38] {B1  } B1 ARRIVED at NORTH for CALL #008 (after 28 min of waiting)
 [00:38] {B1  } B1 STARTED HELP on CALL #008, it will take 10 min
-[00:40] {B2  } B2 ARRIVED at EAST for CALL #010 (after 10 min of waiting)
 [00:40] {C011} CALL #011 ARRIVED: district=NORTH (x=2, y=3) priority=3 spec=MEDIC service=10 min max_wait=50 min
+[00:40] {B2  } B2 ARRIVED at EAST for CALL #010 (after 10 min of waiting)
 [00:40] {B2  } B2 STARTED HELP on CALL #010, it will take 10 min
 [00:40] {DSP } SEARCH: no free MEDIC team can reach NORTH; CALL #011 is queued (waiting calls: 1)
 [00:41] {B3  } CALL #007 HELP FINISHED by B3; total wait=23 min, service=10 min
@@ -141,4 +141,4 @@ Average service: 14.50 min/call
 Simulation end: 120 min
 Processed events: 59
 Invariant violations: 0
-Processes: 6 (TCP client-server, server listens on 0.0.0.0:5610)
+Processes: 6 (UDP client-server, server listens on 0.0.0.0:5610)

@@ -54,7 +54,7 @@ static void usage(const char *program)
     fd_printf(STDOUT_FILENO,
               "Usage: %s [-H host] [-p port] [-w seconds]%s [-l logfile] [-h]\n"
               "  -H host    address or name of the server (default 127.0.0.1)\n"
-              "  -p port    TCP port of the server (default %d)\n"
+              "  -p port    UDP port of the server (default %d)\n"
               "  -w sec     how long to wait for a server that is not started yet (default %d)\n"
               "%s"
               "  -l file    write the lines of this program into a local log file as well\n"

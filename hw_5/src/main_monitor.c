@@ -33,7 +33,7 @@ static void usage(const char *program)
     fd_printf(STDOUT_FILENO,
               "Usage: %s [-H host] [-p port] [-w seconds] [-n lines] [-P] [-h]\n"
               "  -H host    address or name of the server (default 127.0.0.1)\n"
-              "  -p port    TCP port of the server (default %d)\n"
+              "  -p port    UDP port of the server (default %d)\n"
               "  -w sec     how long to wait for a server that is not started yet (default %d)\n"
               "  -n lines   how many lines of the log to show (1..%d, default %d)\n"
               "  -P         plain mode: no full screen, one line per event (for logs and pipes)\n"

@@ -1,31 +1,31 @@
 # Emergency Dispatch Simulator over the Network
 
-Homework 4 for AKOS, variant 35
+Homework 5 for AKOS, variant 35
 
-A discrete-event simulation of an emergency dispatch service, implemented in C as a client-server application using TCP sockets.
+A discrete-event simulation of an emergency dispatch service, implemented in C as a client-server application using UDP sockets.
 
 The program simulates call intake, dispatching specialized teams, team movement between districts, call servicing, priority escalation, cancellation, unserved calls, shift limits and return to base.
 
 Each entity with independent behaviour is represented by a separate program: the server (clock), dispatcher, teams and callers. Multiple observer programs can monitor the simulation simultaneously.
 
-The simulation logic is the same as in homework 3. Homework 4 adds a network communication layer. All four implementations from homework 3 are preserved.
+The simulation logic is the same as in homework 3 and 4. Homework 4 added a network layer over TCP; homework 5 replaces TCP with UDP. UDP does not guarantee delivery, order or the absence of duplicates, so the program has its own reliable channel on top of it (`rudp.c`). All four implementations from homework 3 are preserved.
 
 ## Programs
 
 | Program | Role |
 |---|---|
-| `ed_net_server` | Clock, event queue, message router and central log |
-| `ed_net_dispatcher` | Assigns available teams to waiting calls |
-| `ed_net_team` | Handles team movement and servicing |
-| `ed_net_callers` | Handles call arrival, escalation, cancellation and timeout |
-| `ed_net_monitor` | Observes the entire simulation |
+| `ed_udp_server` | Clock, event queue, message router and central log |
+| `ed_udp_dispatcher` | Assigns available teams to waiting calls |
+| `ed_udp_team` | Handles team movement and servicing |
+| `ed_udp_callers` | Handles call arrival, escalation, cancellation and timeout |
+| `ed_udp_monitor` | Observes the entire simulation |
 
-The server routes messages between clients. Programs communicate through TCP sockets and can run on different computers.
+The server routes messages between clients. Programs communicate through UDP sockets and can run on different computers.
 
 ## Project structure
 
 ```text
-hw_4_network/
+hw_5/
 ├── incld/
 │   ├── config.h
 │   ├── dispatch.h
@@ -35,6 +35,7 @@ hw_4_network/
 │   ├── message.h
 │   ├── model.h
 │   ├── net.h
+│   ├── rudp.h
 │   ├── output.h
 │   ├── roles.h
 │   ├── sems.h
@@ -48,6 +49,7 @@ hw_4_network/
 │   ├── main_client.c
 │   ├── main_monitor.c
 │   ├── net.c
+│   ├── rudp.c
 │   ├── ipc_net.c
 │   ├── ipc_shm.c
 │   ├── ipc_mq.c
@@ -85,11 +87,11 @@ hw_4_network/
 
 `-c <file>`             configuration file
 
-`-p <port>`             TCP port (default: 5035)
+`-p <port>`             UDP port (default: 5035)
 
 `-b <address>`          interface to listen on
 
-`-T <seconds>`          client connection timeout (0 = unlimited)
+`-T <seconds>`          how long the server waits for a client that is gone (0 = unlimited)
 
 `-S`                    show status in the server terminal
 
@@ -109,7 +111,7 @@ hw_4_network/
 
 `-H <host>`             server address (default: 127.0.0.1)
 
-`-p <port>`             server port (default: 5035)
+`-p <port>`             server UDP port (default: 5035)
 
 `-w <seconds>`          server connection timeout (default: 30)
 
@@ -179,9 +181,10 @@ The server is the only program that communicates directly with all clients.
 
 ## Interprocess Communication
 
-The network implementation uses TCP sockets.
+The network implementation uses UDP sockets.
 
-- `net.c` — TCP connections, frame serialization and network protocol.
+- `rudp.c` — reliable channel over UDP: connection opening, sequence numbers, acknowledgements, retransmission, keep-alive, closing.
+- `net.c` — frame format and serialization of messages and of the whole state.
 - `ipc_net.c` — message routing, client registration and observer communication.
 - `ipc.h` — common interface for all IPC implementations.
 
@@ -200,7 +203,36 @@ All implementations use the same simulation logic. Only the IPC layer differs.
 
 ## Network Protocol
 
-Every TCP message is transmitted as a frame containing:
+The protocol has two levels.
+
+### Level 1: datagrams (`rudp.c`)
+
+One UDP datagram carries a 20-byte header and at most 1000 bytes of data:
+
+```text
+| magic 4 | type 1 | flags 1 | length 2 | session 4 | seq 4 | ack 4 | payload |
+```
+
+- `type` — `CONNECT`, `ACCEPT`, `REFUSE`, `DATA`, `ACK`, `PING`, `CLOSE`, `RESET`;
+- `session` — random number chosen by the client for one connection (the server tells connections apart by address and session);
+- `seq` — offset of the first byte of `DATA` in the byte stream of the channel;
+- `ack` — offset of the next byte that the sender of the datagram expects (every datagram carries it).
+
+Reliability:
+
+- the channel is a stream of bytes, as TCP was, so frames of level 2 did not change;
+- unacknowledged data is kept and is sent again after 50 ms (go-back-N, window of 16 datagrams, the waiting doubles after every loss up to 400 ms); three identical acknowledgements trigger an immediate resend;
+- the receiver accepts only the next expected piece; duplicates and pieces that came too early are dropped and answered with an acknowledgement;
+- `CONNECT` is repeated every 200 ms until `ACCEPT` arrives; a repeated `CONNECT` is answered again;
+- a quiet channel sends `PING` every 500 ms; a channel that hears nothing for 3 s is lost (UDP does not tell that the other end has crashed);
+- `CLOSE` carries the length of the stream: it is handled only after all earlier data has arrived;
+- the server answers `RESET` to datagrams of an unknown connection, so a client of a dropped connection finds it out at once.
+
+The environment variables `ED_UDP_LOSS=<percent>` and `ED_UDP_SEED=<number>` make a program lose that part of its outgoing datagrams on purpose: this is how the reliability is tested.
+
+### Level 2: frames (`net.c`)
+
+Every message is transmitted as a frame containing:
 
 - `magic` — protocol identifier (`ED35`);
 - `version` — protocol version;
@@ -217,7 +249,7 @@ Frame types:
 - `NET_LOG` — log line;
 - `NET_CONTROL` — user control request.
 
-All numeric fields are serialized in network byte order. TCP is a byte stream, so connections use buffers to collect and extract complete frames.
+All numeric fields are serialized in network byte order. A frame can be longer than a datagram and a datagram can end in the middle of a frame, so every channel uses a buffer to collect and extract complete frames.
 
 ## One Step of the Clock
 
@@ -231,14 +263,14 @@ The server considers a message processed after receiving `MSG_DONE` from its rec
 
 ## Client Disconnection and Reconnection
 
-- The server detects disconnected clients and logs the event.
+- The server detects disconnected clients (`CLOSE` of a client that exits, silence of 3 seconds for a client that has crashed) and logs the event.
 - Messages addressed to a disconnected role remain in its queue.
 - A client reconnecting with the same role receives the current simulation state and its pending messages.
 - The server preserves role statistics between connections.
 - `-T` specifies how long the server waits for a client to connect or reconnect.
 - Observers can connect and disconnect at any time without affecting the simulation.
 
-If the server terminates, all connected clients receive a shutdown message or detect the closed connection.
+If the server terminates, all connected clients receive a shutdown message, `CLOSE`, or find out that the server is gone by `RESET`, by the error "port unreachable" or by the silence of 3 seconds.
 
 ## Signals
 
@@ -287,16 +319,17 @@ make
 ```bash
 ./run_network.sh -c config.txt
 ./run_network.sh -m -c tests/test_stress.txt -d 50
+ED_UDP_LOSS=20 ./run_network.sh -c config.txt -d 0   # 20% of the datagrams are lost, the result is the same
 ```
 
 **Network version — separate terminals:**
 
 ```bash
-./bin/ed_net_server -c config.txt -d 150
-./bin/ed_net_dispatcher -H 127.0.0.1
-./bin/ed_net_callers -H 127.0.0.1
-./bin/ed_net_team -H 127.0.0.1
-./bin/ed_net_monitor -H 127.0.0.1
+./bin/ed_udp_server -c config.txt -d 150
+./bin/ed_udp_dispatcher -H 127.0.0.1
+./bin/ed_udp_callers -H 127.0.0.1
+./bin/ed_udp_team -H 127.0.0.1
+./bin/ed_udp_monitor -H 127.0.0.1
 ```
 
 Run one team client for each team in the configuration. Use `-i <id>` to specify a team ID.
@@ -306,16 +339,18 @@ Run one team client for each team in the configuration. Use `-i <id>` to specify
 Server:
 
 ```bash
-./bin/ed_net_server -c config.txt -p 5035
+./bin/ed_udp_server -c config.txt -p 5035
 ```
+
+The port is a UDP port: open it in the firewall as UDP.
 
 Clients:
 
 ```bash
-./bin/ed_net_dispatcher -H <server_address> -p 5035
-./bin/ed_net_team -H <server_address> -p 5035 -i 1
-./bin/ed_net_callers -H <server_address> -p 5035
-./bin/ed_net_monitor -H <server_address> -p 5035
+./bin/ed_udp_dispatcher -H <server_address> -p 5035
+./bin/ed_udp_team -H <server_address> -p 5035 -i 1
+./bin/ed_udp_callers -H <server_address> -p 5035
+./bin/ed_udp_monitor -H <server_address> -p 5035
 ```
 
 The configuration file is required only on the server.

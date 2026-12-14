@@ -65,7 +65,7 @@ if [ ! -f "$CONFIG" ]; then
     exit 1
 fi
 
-if [ ! -x "$BIN/ed_net_server" ]; then
+if [ ! -x "$BIN/ed_udp_server" ]; then
     echo "build the programs first: make" >&2
     exit 1
 fi
@@ -76,22 +76,22 @@ TEAMS=$(awk '/^\[/{s=$0; next} s=="[TEAMS]" && $0 !~ /^[ \t]*(#|$)/ {n++} END{pr
 pids=()
 
 for ((m = 0; m < MONITORS; m++)); do
-    "$BIN/ed_net_monitor" -H "$HOST" -p "$PORT" -w 15 -P &
+    "$BIN/ed_udp_monitor" -H "$HOST" -p "$PORT" -w 15 -P &
     pids+=($!)
 done
 
-"$BIN/ed_net_dispatcher" -H "$HOST" -p "$PORT" -w 15 &
+"$BIN/ed_udp_dispatcher" -H "$HOST" -p "$PORT" -w 15 &
 pids+=($!)
 
 for ((t = 0; t < TEAMS; t++)); do
-    "$BIN/ed_net_team" -H "$HOST" -p "$PORT" -w 15 &
+    "$BIN/ed_udp_team" -H "$HOST" -p "$PORT" -w 15 &
     pids+=($!)
 done
 
-"$BIN/ed_net_callers" -H "$HOST" -p "$PORT" -w 15 &
+"$BIN/ed_udp_callers" -H "$HOST" -p "$PORT" -w 15 &
 pids+=($!)
 
-"$BIN/ed_net_server" "$@"
+"$BIN/ed_udp_server" "$@"
 code=$?
 
 # the clients end when the server sends them MSG_SHUTDOWN

@@ -292,7 +292,7 @@ int print_usage(const char *program)
         "  -r seed    enable the random call generator with the given seed\n"
         "  -n name    session name of the IPC objects (independent versions, default main)\n"
 #ifdef IPC_NET
-        "  -p port    TCP port of this server (default 5035)\n"
+        "  -p port    UDP port of this server (default 5035)\n"
         "  -b addr    interface to listen on (default: every interface of the computer)\n"
         "  -T sec     how long to wait for a client: the first registration and a client\n"
         "             that was stopped during the shift (0 = without a limit)\n"

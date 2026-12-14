@@ -1,9 +1,11 @@
 #define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE // struct sockaddr_storage and friends together with -std=c11
 
 #include "ipc.h"
 #include "config.h"
 #include "event_queue.h"
 #include "net.h"
+#include "rudp.h"
 #include "signals.h"
 #include "simulation.h"
 #include "utils.h"
@@ -11,11 +13,13 @@
 
 #include <errno.h>
 #include <limits.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,11 +35,10 @@
 #define SLOT_COUNT (SLOT_OBSERVER0 + MAX_OBSERVERS)
 #define CONN_COUNT (SLOT_COUNT + 8) // + connections that have not chosen a role yet
 
-#define PUMP_STEP_MS 100   // step of the waiting loops of the server
+#define PUMP_STEP_MS 20    // step of the waiting loops of the server (the timers of the channels tick in it)
 #define EXIT_WAIT_MS 5000  // how long the server waits for the statistics of the clients
 #define NOTE_EVERY_MS 3000 // how often the server says which client it is waiting for
 #define OBS_QUEUE_LIMIT 512 // frames kept for an observer that does not read fast enough
-#define LISTEN_BACKLOG 16
 
 /**
  * @struct Frame
@@ -63,14 +66,14 @@ typedef struct
 
 /**
  * @struct Conn
- * @brief One TCP connection of the server
+ * @brief One client of the server: a reliable channel over the UDP socket of the server
  */
 typedef struct
 {
-    int fd;                  // -1 = free
+    int used;                // 0 = free
     int slot;                // role slot, -1 = the client has not registered yet
     int role;                // Role, -1 = unknown
-    NetInput input;          // bytes of an unfinished frame
+    NetChan chan;            // the channel: its address, send buffer and the bytes of an unfinished frame
     char name[NET_ADDR_LEN]; // address of the client, for the log
 } Conn;
 
@@ -97,13 +100,14 @@ static char config_path[LINE_LEN];               // absolute path of the configu
 static char endpoint_host[NET_HOST_LEN] = "";    // -b (server) / -H (client)
 static int endpoint_port = NET_DEFAULT_PORT;     // -p
 static int lost_timeout = 0;                     // -T, seconds, 0 = wait without a limit
-static char flavour_text[128] = "client-server over TCP";
+static char flavour_text[128] = "client-server over UDP";
 
 // SERVER
-static int listen_fd = -1;
+static int listen_fd = -1;     // the one UDP socket of the server: all clients write into it
 static Conn conns[CONN_COUNT];
 static Slot slots[SLOT_COUNT];
 static NetFrame incoming;       // frame that is being read (16 KiB, not on the stack)
+static unsigned long total_sent = 0, total_resent = 0, total_dropped = 0; // datagrams of the channels that are closed
 static unsigned char payload[NET_FRAME_MAX];            // payload being packed
 static unsigned char build[NET_HEADER_LEN + NET_FRAME_MAX]; // whole frame being built
 static int stats_received = 0;
@@ -111,8 +115,8 @@ static int shutting_down = 0;
 static int counters_merged = 0; // 1 = the statistics of the clients are already in the model
 
 // CLIENT
-static int sock = -1;
-static NetInput sock_input;
+static NetChan cchan;          // client: the channel to the server
+static int chan_active = 0;    // 1 = the client has opened the channel
 static int server_lost = 0; // 1 = the connection broke before the end of the shift
 static int stop_sent = 0;   // the request of the user has already been sent
 static int close_sent = 0;
@@ -161,7 +165,7 @@ const char *ipc_calls_layout(void)
 /**
  * @brief Address of the server (command line)
  * @param host Address to bind (server) or to connect to (client), NULL = default
- * @param port TCP port
+ * @param port UDP port
  */
 void ipc_set_endpoint(const char *host, int port)
 {
@@ -431,7 +435,7 @@ static void prune_sent(Queue *queue)
 }
 
 /**
- * @brief Writes as much of the queue of a slot into the socket as the socket takes
+ * @brief Writes as much of the queue of a slot into the channel as the channel takes
  * @param slot Number of the slot
  */
 static void drop_conn(int idx, const char *why);
@@ -443,28 +447,26 @@ static void flush_slot(int slot)
 
     int conn = slots[slot].conn;
 
-    if (conn < 0 || conns[conn].fd < 0)
+    if (conn < 0 || !conns[conn].used)
         return;
 
     for (Frame *frame = slots[slot].out.head; frame != NULL; frame = frame->next)
     {
         while (frame->sent < frame->length)
         {
-            ssize_t written = write(conns[conn].fd, frame->data + frame->sent, frame->length - frame->sent);
+            // the bytes go into the send buffer of the channel; the channel cuts them into datagrams
+            long taken = rudp_write(&conns[conn].chan, frame->data + frame->sent, frame->length - frame->sent);
 
-            if (written > 0)
+            if (taken > 0)
             {
-                frame->sent += (size_t)written;
+                frame->sent += (size_t)taken;
                 continue;
             }
 
-            if (written < 0 && errno == EINTR)
-                continue;
+            if (taken == 0)
+                return; // the buffer is full, the rest goes out when the acknowledgements free it
 
-            if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                return; // the socket is full, the rest goes out on the next POLLOUT
-
-            drop_conn(conn, "the connection cannot be written any more");
+            drop_conn(conn, "the channel cannot be written any more");
             return;
         }
     }
@@ -716,51 +718,72 @@ static void fan_out_log(const char *line)
 static int free_conn(void)
 {
     for (int idx = 0; idx < CONN_COUNT; idx++)
-        if (conns[idx].fd < 0)
+        if (!conns[idx].used)
             return idx;
 
     return -1;
 }
 
 /**
- * @brief Tells a client why it is not accepted and closes the socket
- * @param fd The socket
- * @param reason Text for the user of the client
+ * @brief Frees the place of a connection
+ * @param idx Index of the connection
  */
-static void refuse(int fd, const char *reason)
+static void forget_conn(int idx)
 {
-    net_write_frame(fd, NET_LOG, 0, -1, 0, (const unsigned char *)reason, strlen(reason));
-    close(fd);
+    total_sent += conns[idx].chan.sent_datagrams;
+    total_resent += conns[idx].chan.resent_datagrams;
+    total_dropped += conns[idx].chan.dropped_datagrams;
+
+    memset(&conns[idx], 0, sizeof(conns[idx]));
+    conns[idx].used = 0;
+    conns[idx].slot = -1;
+    conns[idx].role = -1;
 }
 
 /**
- * @brief Accepts every waiting connection
+ * @brief Tells a client why it is not accepted and closes its channel
+ * @param idx Index of the connection
+ * @param reason Text for the user of the client
  */
-static void accept_new(void)
+static void refuse_conn(int idx, const char *reason)
 {
-    for (;;)
+    unsigned char bytes[NET_HEADER_LEN + 256];
+
+    size_t length = net_build_frame(bytes, sizeof(bytes), NET_LOG, 0, -1, 0, (const unsigned char *)reason,
+                                    strlen(reason) < 256 ? strlen(reason) : 256);
+
+    if (length > 0)
+        rudp_write(&conns[idx].chan, bytes, length);
+
+    rudp_close(&conns[idx].chan, 0);
+    forget_conn(idx);
+}
+
+/**
+ * @brief A datagram CONNECT came: a new client gets a connection (or is refused)
+ * @param from Address of the client
+ * @param from_len Length of the address
+ * @param session The number that the client has chosen for this connection
+ */
+static void open_conn(const struct sockaddr_storage *from, socklen_t from_len, uint32_t session)
+{
+    int idx = free_conn();
+
+    if (idx < 0)
     {
-        int fd = net_accept(listen_fd);
-
-        if (fd < 0)
-            return; // nothing more to accept
-
-        int idx = free_conn();
-
-        if (idx < 0)
-        {
-            refuse(fd, "the server has no free connection left");
-            continue;
-        }
-
-        memset(&conns[idx], 0, sizeof(conns[idx]));
-
-        conns[idx].fd = fd;
-        conns[idx].slot = -1;
-        conns[idx].role = -1;
-
-        net_peer_name(fd, conns[idx].name, sizeof(conns[idx].name));
+        const char *reason = "the server has no free connection left";
+        rudp_send_to(listen_fd, from, from_len, RUDP_REFUSE, session, (const unsigned char *)reason, strlen(reason));
+        return;
     }
+
+    memset(&conns[idx], 0, sizeof(conns[idx]));
+
+    conns[idx].used = 1;
+    conns[idx].slot = -1;
+    conns[idx].role = -1;
+
+    rudp_accept(&conns[idx].chan, listen_fd, from, from_len, session);
+    rudp_addr_name(from, from_len, conns[idx].name, sizeof(conns[idx].name));
 }
 
 /**
@@ -770,17 +793,13 @@ static void accept_new(void)
  */
 static void drop_conn(int idx, const char *why)
 {
-    if (idx < 0 || idx >= CONN_COUNT || conns[idx].fd < 0)
+    if (idx < 0 || idx >= CONN_COUNT || !conns[idx].used)
         return;
 
     int slot = conns[idx].slot;
 
-    close(conns[idx].fd);
-
-    memset(&conns[idx], 0, sizeof(conns[idx]));
-    conns[idx].fd = -1;
-    conns[idx].slot = -1;
-    conns[idx].role = -1;
+    rudp_close(&conns[idx].chan, 0); // CLOSE for a client that is still there (nothing if it has closed itself)
+    forget_conn(idx);
 
     if (slot < 0)
         return;
@@ -864,8 +883,7 @@ static void handle_hello(int idx, const Message *message)
 
         if (slot < 0)
         {
-            refuse(conns[idx].fd, "too many observers are connected to this server");
-            conns[idx].fd = -1;
+            refuse_conn(idx, "too many observers are connected to this server");
             return;
         }
     }
@@ -883,8 +901,7 @@ static void handle_hello(int idx, const Message *message)
 
             if (slot < 0)
             {
-                refuse(conns[idx].fd, "this configuration has no team with the id you asked for");
-                conns[idx].fd = -1;
+                refuse_conn(idx, "this configuration has no team with the id you asked for");
                 return;
             }
         }
@@ -896,8 +913,7 @@ static void handle_hello(int idx, const Message *message)
 
     if (slot < 0 || slots[slot].online)
     {
-        refuse(conns[idx].fd, "this role is already played by another program");
-        conns[idx].fd = -1;
+        refuse_conn(idx, "this role is already played by another program");
         return;
     }
 
@@ -1104,17 +1120,15 @@ static void handle_frame(Simulation *sim, int idx, const NetFrame *frame)
 }
 
 /**
- * @brief Reads and handles everything that one connection has sent
+ * @brief Handles every frame that the channel of a client has collected
  * @param sim The model of the server
  * @param idx Index of the connection
  */
 static void read_conn(Simulation *sim, int idx)
 {
-    int result = net_feed(&conns[idx].input, conns[idx].fd);
-
     for (;;)
     {
-        int taken = net_take(&conns[idx].input, &incoming);
+        int taken = net_take(&conns[idx].chan.input, &incoming);
 
         if (taken == 0)
             break; // the rest of the frame comes later
@@ -1127,12 +1141,113 @@ static void read_conn(Simulation *sim, int idx)
 
         handle_frame(sim, idx, &incoming);
 
-        if (conns[idx].fd < 0)
+        if (!conns[idx].used)
             return; // the frame has closed this connection
     }
 
-    if (result <= 0)
-        drop_conn(idx, result == 0 ? "the program has closed the connection" : "a read error");
+    // a UDP channel has no "connection closed": CLOSE and the silence of the other end say it
+    if (conns[idx].chan.state == RUDP_CLOSED)
+        drop_conn(idx, "the program has closed the connection");
+    else if (conns[idx].chan.state == RUDP_LOST)
+        drop_conn(idx, "no datagram from the program for too long");
+}
+
+/**
+ * @brief Finds the connection of a client by its address and the number of the session
+ * @param session The session; 0 = any session of this address
+ * @return Index of the connection or -1
+ */
+static int find_conn(const struct sockaddr_storage *from, socklen_t from_len, uint32_t session)
+{
+    for (int idx = 0; idx < CONN_COUNT; idx++)
+        if (conns[idx].used && rudp_addr_equal(&conns[idx].chan.peer, conns[idx].chan.peer_len, from, from_len) &&
+            (session == 0 || conns[idx].chan.session == session))
+            return idx;
+
+    return -1;
+}
+
+/**
+ * @brief Reads every datagram that is waiting in the socket of the server and gives it to its channel
+ * @param sim The model of the server
+ */
+static void receive_datagrams(Simulation *sim)
+{
+    static unsigned char data[RUDP_DGRAM_MAX + 64];
+
+    for (;;)
+    {
+        struct sockaddr_storage from;
+        socklen_t from_len = sizeof(from);
+
+        ssize_t bytes = recvfrom(listen_fd, data, sizeof(data), 0, (struct sockaddr *)&from, &from_len);
+
+        if (bytes < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            return; // EAGAIN: the socket is empty
+        }
+
+        RudpHeader header;
+        const unsigned char *body = NULL;
+
+        if (!rudp_parse(data, (size_t)bytes, &header, &body))
+            continue; // not our protocol
+
+        int idx = find_conn(&from, from_len, header.session);
+
+        if (header.type == RUDP_CONNECT)
+        {
+            if (idx >= 0)
+            {
+                rudp_input(&conns[idx].chan, &header, body); // the client has not got ACCEPT: it is said again
+                continue;
+            }
+
+            // the same address with another session: the program was started again on the same port
+            int old = find_conn(&from, from_len, 0);
+
+            if (old >= 0)
+                drop_conn(old, "the program was started again");
+
+            open_conn(&from, from_len, header.session);
+            continue;
+        }
+
+        if (idx < 0)
+        {
+            // a client that the server does not know (it was dropped or the server was restarted)
+            if (header.type == RUDP_DATA || header.type == RUDP_PING || header.type == RUDP_ACK)
+                rudp_send_to(listen_fd, &from, from_len, RUDP_RESET, header.session, NULL, 0);
+            continue;
+        }
+
+        rudp_input(&conns[idx].chan, &header, body);
+        read_conn(sim, idx);
+    }
+}
+
+/**
+ * @brief The timers of all channels and the frames that wait for room in their send buffers
+ * @param sim The model of the server
+ */
+static void service_channels(Simulation *sim)
+{
+    for (int idx = 0; idx < CONN_COUNT; idx++)
+    {
+        if (!conns[idx].used)
+            continue;
+
+        rudp_tick(&conns[idx].chan); // sends again what is not acknowledged, PING, finds a lost client
+
+        if (conns[idx].slot >= 0 && slot_has_unsent(conns[idx].slot))
+            flush_slot(conns[idx].slot);
+
+        if (conns[idx].used && conns[idx].chan.state != RUDP_OPEN)
+            read_conn(sim, idx);
+    }
 }
 
 /**
@@ -1169,8 +1284,8 @@ static int blocked_slot(void)
  */
 static int pump(Simulation *sim, int timeout_ms, int until_quiet)
 {
-    struct pollfd set[CONN_COUNT + 1];
-    int owner[CONN_COUNT + 1];
+    long long started = rudp_now_ms();
+    long long last = started;
 
     int waited = 0;
     int offline_ms = 0;
@@ -1181,29 +1296,6 @@ static int pump(Simulation *sim, int timeout_ms, int until_quiet)
         if (until_quiet && quiet())
             return 1;
 
-        int count = 0;
-
-        if (listen_fd >= 0)
-        {
-            set[0].fd = listen_fd;
-            set[0].events = POLLIN;
-            set[0].revents = 0;
-            owner[0] = -1;
-            count = 1;
-        }
-
-        for (int idx = 0; idx < CONN_COUNT; idx++)
-        {
-            if (conns[idx].fd < 0)
-                continue;
-
-            set[count].fd = conns[idx].fd;
-            set[count].events = (short)(POLLIN | (slot_has_unsent(conns[idx].slot) ? POLLOUT : 0));
-            set[count].revents = 0;
-            owner[count] = idx;
-            count++;
-        }
-
         int step = PUMP_STEP_MS;
 
         if (timeout_ms >= 0 && timeout_ms - waited < step)
@@ -1212,7 +1304,9 @@ static int pump(Simulation *sim, int timeout_ms, int until_quiet)
         if (step < 0)
             step = 0;
 
-        int ready = poll(set, (nfds_t)count, step);
+        struct pollfd item = {listen_fd, POLLIN, 0};
+
+        int ready = poll(&item, 1, step);
 
         if (ready < 0 && errno != EINTR)
         {
@@ -1220,34 +1314,22 @@ static int pump(Simulation *sim, int timeout_ms, int until_quiet)
             return -1;
         }
 
-        for (int item = 0; ready > 0 && item < count; item++)
-        {
-            if (set[item].revents == 0)
-                continue;
+        if (ready > 0)
+            receive_datagrams(sim);
 
-            if (owner[item] < 0)
-            {
-                accept_new();
-                continue;
-            }
+        service_channels(sim);
 
-            int idx = owner[item];
-
-            if ((set[item].revents & POLLOUT) && conns[idx].fd >= 0)
-                flush_slot(conns[idx].slot);
-
-            if ((set[item].revents & (POLLIN | POLLHUP | POLLERR)) && conns[idx].fd >= 0)
-                read_conn(sim, idx);
-        }
-
-        waited += step;
+        long long now = rudp_now_ms();
+        int elapsed = (int)(now - last); // the real time: poll() may return earlier
+        last = now;
+        waited = (int)(now - started);
 
         // the model needs a client that is not there: say so and keep the work
         int blocked = blocked_slot();
 
         if (blocked >= 0)
         {
-            offline_ms += step;
+            offline_ms += elapsed;
 
             if (offline_ms - noted >= NOTE_EVERY_MS)
             {
@@ -1317,7 +1399,7 @@ Simulation *ipc_server_init(const Simulation *loaded, const char *session)
     for (int idx = 0; idx < CONN_COUNT; idx++)
     {
         memset(&conns[idx], 0, sizeof(conns[idx]));
-        conns[idx].fd = -1;
+        conns[idx].used = 0;
         conns[idx].slot = -1;
         conns[idx].role = -1;
     }
@@ -1328,7 +1410,7 @@ Simulation *ipc_server_init(const Simulation *loaded, const char *session)
         slots[slot].conn = -1;
     }
 
-    listen_fd = net_listen(endpoint_host, endpoint_port, LISTEN_BACKLOG);
+    listen_fd = rudp_server_socket(endpoint_host, endpoint_port);
 
     if (listen_fd < 0)
     {
@@ -1337,8 +1419,8 @@ Simulation *ipc_server_init(const Simulation *loaded, const char *session)
     }
 
     char local[NET_ADDR_LEN];
-    net_local_name(listen_fd, local, sizeof(local));
-    snprintf(flavour_text, sizeof(flavour_text), "TCP client-server, server listens on %s", local);
+    rudp_local_name(listen_fd, local, sizeof(local));
+    snprintf(flavour_text, sizeof(flavour_text), "UDP client-server, server listens on %s", local);
 
     atexit(ipc_server_cleanup);
 
@@ -1375,15 +1457,15 @@ static void print_missing(const Simulation *sim)
 int ipc_start_processes(Simulation *sim)
 {
     char local[NET_ADDR_LEN];
-    net_local_name(listen_fd, local, sizeof(local));
+    rudp_local_name(listen_fd, local, sizeof(local));
 
     fd_printf(STDOUT_FILENO,
-              "[server] pid %d listens on %s. Start the other programs on this or on any\n"
+              "[server] pid %d listens on UDP %s. Start the other programs on this or on any\n"
               "         other computer of the network (-H = address of this server):\n"
-              "         ./bin/ed_net_dispatcher -H <server> -p %d\n"
-              "         ./bin/ed_net_callers    -H <server> -p %d\n"
-              "         ./bin/ed_net_team       -H <server> -p %d   (%d times, or -i <team id>)\n"
-              "         ./bin/ed_net_monitor    -H <server> -p %d   (any number, at any time)\n",
+              "         ./bin/ed_udp_dispatcher -H <server> -p %d\n"
+              "         ./bin/ed_udp_callers    -H <server> -p %d\n"
+              "         ./bin/ed_udp_team       -H <server> -p %d   (%d times, or -i <team id>)\n"
+              "         ./bin/ed_udp_monitor    -H <server> -p %d   (any number, at any time)\n",
               (int)getpid(), local, endpoint_port, endpoint_port, endpoint_port, sim->team_count, endpoint_port);
 
     int needed = 2 + sim->team_count;
@@ -1538,12 +1620,16 @@ void ipc_server_cleanup(void)
 
     is_server = 0;
 
+    // every client that is still there is told that the server is gone (CLOSE, three copies)
     for (int idx = 0; idx < CONN_COUNT; idx++)
-        if (conns[idx].fd >= 0)
+        if (conns[idx].used)
         {
-            close(conns[idx].fd);
-            conns[idx].fd = -1;
+            rudp_close(&conns[idx].chan, 0);
+            forget_conn(idx);
         }
+
+    fd_printf(STDOUT_FILENO, "[server] UDP: %lu datagrams sent, %lu of them sent again, %lu received datagrams ignored\n",
+              total_sent, total_resent, total_dropped);
 
     for (int slot = 0; slot < SLOT_COUNT; slot++)
         queue_clear(&slots[slot].out);
@@ -1642,7 +1728,7 @@ static void stamp(Simulation *sim, Message *message)
  */
 static int client_send(const Message *message, int dest_kind, int dest_idx)
 {
-    if (sock < 0)
+    if (!chan_active)
         return 0;
 
     size_t length = net_pack_message(payload, sizeof(payload), message);
@@ -1650,7 +1736,7 @@ static int client_send(const Message *message, int dest_kind, int dest_idx)
     if (length == 0)
         return 0;
 
-    if (!net_write_frame(sock, NET_MESSAGE, 0, dest_kind, dest_idx, payload, length))
+    if (!rudp_write_frame(&cchan, NET_MESSAGE, 0, dest_kind, dest_idx, payload, length))
     {
         server_lost = 1;
         return 0;
@@ -1736,7 +1822,7 @@ static void forward_requests(void)
         size_t length = net_pack_control(body, sizeof(body), NET_CTRL_STOP, requests.stop_signal);
 
         if (length > 0)
-            net_write_frame(sock, NET_CONTROL, 0, -1, 0, body, length);
+            rudp_write_frame(&cchan, NET_CONTROL, 0, -1, 0, body, length);
 
         fd_printf(STDOUT_FILENO, "[client] the request to stop was sent to the server\n");
     }
@@ -1747,7 +1833,7 @@ static void forward_requests(void)
         size_t length = net_pack_control(body, sizeof(body), NET_CTRL_CLOSE, SIGQUIT);
 
         if (length > 0)
-            net_write_frame(sock, NET_CONTROL, 0, -1, 0, body, length);
+            rudp_write_frame(&cchan, NET_CONTROL, 0, -1, 0, body, length);
 
         fd_printf(STDOUT_FILENO, "[client] the request to close the intake was sent to the server\n");
     }
@@ -1757,7 +1843,7 @@ static void forward_requests(void)
         size_t length = net_pack_control(body, sizeof(body), NET_CTRL_SNAPSHOT, SIGUSR1);
 
         if (length > 0)
-            net_write_frame(sock, NET_CONTROL, 0, -1, 0, body, length);
+            rudp_write_frame(&cchan, NET_CONTROL, 0, -1, 0, body, length);
     }
 }
 
@@ -1775,12 +1861,12 @@ Message ipc_receive(Simulation *sim)
     message.call_idx = -1;
     message.team_idx = -1;
 
-    if (sock < 0)
+    if (!chan_active)
         return message;
 
     for (;;)
     {
-        int result = net_read_frame(sock, &sock_input, &incoming);
+        int result = rudp_read_frame(&cchan, &incoming);
 
         if (result == -2)
         {
@@ -1965,34 +2051,35 @@ void ipc_log_line(const char *line)
         return;
     }
 
-    if (sock >= 0)
-        net_write_frame(sock, NET_LOG, 0, -1, 0, (const unsigned char *)line, strlen(line));
+    if (chan_active)
+        rudp_write_frame(&cchan, NET_LOG, 0, -1, 0, (const unsigned char *)line, strlen(line));
 }
 
 /**
- * @brief Connects a client to the server and takes a free role
+ * @brief One attempt to connect a client to the server and to take a role
  * @param role The role this program wants to play
  * @param idx In: id of the wanted team (0 = any); out: index of the team
- * @param session Not used by the network version
  * @param wait_seconds How long to wait for a server that is not started yet
+ * @param busy Out: 1 = the role is played by another program (maybe a crashed one that the server has not
+ *             noticed yet: UDP tells nothing about a crash, the server learns it after the silence of 3 s)
+ * @param say 1 = print the reason of a refusal
  * @return The mirror of the model, NULL on failure
  */
-Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait_seconds)
+static Simulation *attach_once(Role role, int *idx, int wait_seconds, int *busy, int say)
 {
-    (void)session;
+    *busy = 0;
 
     const char *host = endpoint_host[0] ? endpoint_host : "127.0.0.1";
 
-    sock = net_connect(host, endpoint_port, wait_seconds);
+    chan_active = rudp_connect(&cchan, host, endpoint_port, wait_seconds);
 
-    if (sock < 0)
+    if (!chan_active)
     {
         fprintf(stderr, "no server answers at %s:%d\n", host, endpoint_port);
         return NULL;
     }
 
-    sock_input.length = 0;
-    snprintf(flavour_text, sizeof(flavour_text), "TCP client of the server %s:%d", host, endpoint_port);
+    snprintf(flavour_text, sizeof(flavour_text), "UDP client of the server %s:%d", host, endpoint_port);
 
     ipc_set_self(role, 0);
 
@@ -2010,8 +2097,8 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
     if (!client_send(&hello, BOX_CLOCK, 0))
     {
         fprintf(stderr, "cannot send the registration to the server\n");
-        close(sock);
-        sock = -1;
+        rudp_release(&cchan);
+        chan_active = 0;
         return NULL;
     }
 
@@ -2027,15 +2114,15 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
 
     while (!have_welcome || !have_state)
     {
-        int result = net_read_frame(sock, &sock_input, &incoming);
+        int result = rudp_read_frame(&cchan, &incoming);
 
         if (result == -2)
         {
             if (signals_stop_requested())
             {
                 fprintf(stderr, "interrupted while registering\n");
-                close(sock);
-                sock = -1;
+                rudp_release(&cchan);
+                chan_active = 0;
                 return NULL;
             }
 
@@ -2045,12 +2132,17 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
         if (result <= 0)
         {
             if (refusal[0] != '\0')
-                fprintf(stderr, "the server refused this program: %s\n", refusal);
+            {
+                *busy = strstr(refusal, "already played") != NULL;
+
+                if (say || !*busy)
+                    fprintf(stderr, "the server refused this program: %s\n", refusal);
+            }
             else
                 fprintf(stderr, "the server closed the connection during the registration\n");
 
-            close(sock);
-            sock = -1;
+            rudp_release(&cchan);
+            chan_active = 0;
             return NULL;
         }
 
@@ -2084,8 +2176,8 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
 
             fprintf(stderr, "protocol error: the server sent %d before the welcome\n", message.type);
 
-            close(sock);
-            sock = -1;
+            rudp_release(&cchan);
+            chan_active = 0;
             return NULL;
         }
     }
@@ -2112,12 +2204,52 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
     if (!validate_simulation(&model))
     {
         fprintf(stderr, "the model of the server does not pass the validation\n");
-        close(sock);
-        sock = -1;
+        rudp_release(&cchan);
+        chan_active = 0;
         return NULL;
     }
 
     return &model;
+}
+
+/**
+ * @brief Connects a client to the server and takes a free role
+ * @details If the role is still held by the previous client that has crashed, the server notices it only
+ * after RUDP_TIMEOUT_MS of silence (a TCP server would see the reset at once). So a refusal "the role is
+ * already played" is not final: the client tries again until wait_seconds are over.
+ * @param role The role this program wants to play
+ * @param idx In: id of the wanted team (0 = any); out: index of the team
+ * @param session Not used by the network version
+ * @param wait_seconds How long to wait for a server that is not started yet or for a role that is not free yet
+ * @return The mirror of the model, NULL on failure
+ */
+Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait_seconds)
+{
+    (void)session;
+
+    long long deadline = rudp_now_ms() + (long long)wait_seconds * 1000;
+    int announced = 0;
+
+    for (;;)
+    {
+        int busy = 0;
+        long long left = deadline - rudp_now_ms();
+        int last = left < 600;
+
+        Simulation *result = attach_once(role, idx, left > 1000 ? (int)(left / 1000) : 1, &busy, last);
+
+        if (result != NULL || !busy || last || signals_stop_requested())
+            return result;
+
+        if (!announced)
+        {
+            fd_printf(STDOUT_FILENO, "[client] the role is played by another program, waiting for it to be free ...\n");
+            announced = 1;
+        }
+
+        struct timespec pause = {0, 300 * 1000000L};
+        nanosleep(&pause, NULL);
+    }
 }
 
 /**
@@ -2126,7 +2258,7 @@ Simulation *ipc_client_attach(Role role, int *idx, const char *session, int wait
  */
 void ipc_client_detach(Simulation *sim)
 {
-    if (is_server || sock < 0)
+    if (is_server || !chan_active)
         return;
 
     if (!server_lost)
@@ -2144,15 +2276,15 @@ void ipc_client_detach(Simulation *sim)
         client_send(&stats, BOX_CLOCK, 0);
     }
 
-    close(sock);
-    sock = -1;
+    rudp_close(&cchan, 1500); // waits until the statistics are acknowledged, then CLOSE
+    chan_active = 0;
 }
 
 
 /**
  * @brief Connects an observer to the server
  * @param host Address of the server
- * @param port TCP port of the server
+ * @param port UDP port of the server
  * @param wait_seconds How long to wait for a server that is not started yet
  * @return 1 on success, 0 on failure
  */
@@ -2160,15 +2292,14 @@ int ipc_observer_attach(const char *host, int port, int wait_seconds)
 {
     ipc_set_endpoint(host, port);
 
-    sock = net_connect(host && *host ? host : "127.0.0.1", endpoint_port, wait_seconds);
+    chan_active = rudp_connect(&cchan, host && *host ? host : "127.0.0.1", endpoint_port, wait_seconds);
 
-    if (sock < 0)
+    if (!chan_active)
     {
         fprintf(stderr, "no server answers at %s:%d\n", host ? host : "127.0.0.1", endpoint_port);
         return 0;
     }
 
-    sock_input.length = 0;
     ipc_set_self(ROLE_OBSERVER, 0);
 
     Message hello;
@@ -2183,8 +2314,8 @@ int ipc_observer_attach(const char *host, int port, int wait_seconds)
     if (!client_send(&hello, BOX_CLOCK, 0))
     {
         fprintf(stderr, "cannot send the registration to the server\n");
-        close(sock);
-        sock = -1;
+        rudp_release(&cchan);
+        chan_active = 0;
         return 0;
     }
 
@@ -2200,12 +2331,12 @@ int ipc_observer_attach(const char *host, int port, int wait_seconds)
  */
 int ipc_observer_next(NetState *state, char *line, size_t size)
 {
-    if (sock < 0)
+    if (!chan_active)
         return 0;
 
     for (;;)
     {
-        int result = net_read_frame(sock, &sock_input, &incoming);
+        int result = rudp_read_frame(&cchan, &incoming);
 
         if (result == -2)
             return -2;
@@ -2242,9 +2373,9 @@ int ipc_observer_next(NetState *state, char *line, size_t size)
  */
 void ipc_observer_detach(void)
 {
-    if (sock >= 0)
+    if (chan_active)
     {
-        close(sock);
-        sock = -1;
+        rudp_close(&cchan, 500);
+        chan_active = 0;
     }
 }

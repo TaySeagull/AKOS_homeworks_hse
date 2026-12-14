@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 #
-# Automatic tests of the emergency dispatch simulator (homework 4, network).
+# Automatic tests of the emergency dispatch simulator (homework 5, network over UDP).
 #
 # Usage: ./run_tests.sh [net] [fork_named] [fork_unnamed] [shm] [mq]  (default: all five)
 #
-# "net" is the client-server version of homework 4, the other four variants are
+# "net" is the client-server version of homework 5 (UDP), the other four variants are
 # the versions of homework 3 whose simulation logic it reuses.
 #
 # Every program is checked with the same scenarios:
@@ -33,7 +33,7 @@ cd "$(dirname "$0")"
 VARIANTS=("$@")
 [ ${#VARIANTS[@]} -eq 0 ] && VARIANTS=(net fork_named fork_unnamed shm mq)
 
-# every run of the network version gets its own TCP port
+# every run of the network version gets its own UDP port
 PORT_BASE=${PORT_BASE:-5600}
 PORT=$PORT_BASE
 
@@ -94,7 +94,7 @@ new_session() {
     SESSION="t$$_$counter"
 }
 
-# a new TCP port for the network version
+# a new UDP port for the network version
 new_port() {
     counter=$((counter + 1))
     PORT=$((PORT_BASE + counter % 300))
@@ -142,7 +142,7 @@ start_sim() {
         RUNNER=$!
         CLOCK=""
         for _ in $(seq 1 50); do
-            CLOCK=$(pgrep -f "ed_net_server .*-p $PORT" | head -1)
+            CLOCK=$(pgrep -f "ed_udp_server .*-p $PORT" | head -1)
             [ -n "$CLOCK" ] && break
             sleep 0.1
         done
@@ -155,7 +155,7 @@ team_pid() {
     case "$VARIANT" in
     fork_named | fork_unnamed) pgrep -P "$CLOCK" | sed -n '2p' ;; # 1st child = dispatcher
     shm | mq) pgrep -f "ed_${VARIANT}_team -n $SESSION" | head -1 ;;
-    net) pgrep -f "ed_net_team .*-p $PORT" | head -1 ;;
+    net) pgrep -f "ed_udp_team .*-p $PORT" | head -1 ;;
     esac
 }
 
@@ -171,7 +171,7 @@ for VARIANT in "${VARIANTS[@]}"; do
     case "$VARIANT" in
     fork_named | fork_unnamed) need=bin/ed_$VARIANT ;;
     shm | mq) need=bin/ed_${VARIANT}_clock ;;
-    net) need=bin/ed_net_server ;;
+    net) need=bin/ed_udp_server ;;
     *) echo "unknown variant $VARIANT"; exit 1 ;;
     esac
 
@@ -229,7 +229,7 @@ for VARIANT in "${VARIANTS[@]}"; do
         # the independent versions: the clock refuses the file before the clients come
         case "$VARIANT" in
         fork_named | fork_unnamed) prog=./bin/ed_$VARIANT ;;
-        net) prog=./bin/ed_net_server ;;
+        net) prog=./bin/ed_udp_server ;;
         *) prog=./bin/ed_${VARIANT}_clock ;;
         esac
         if $prog -c "$config" -d 0 -l "$OUT_DIR/$name.log" >"$OUT_DIR/$name.out" 2>&1; then
@@ -364,7 +364,7 @@ for VARIANT in "${VARIANTS[@]}"; do
     echo "=== Command line ==="
     case "$VARIANT" in
     fork_named | fork_unnamed) prog=./bin/ed_$VARIANT ;;
-    net) prog=./bin/ed_net_server ;;
+    net) prog=./bin/ed_udp_server ;;
     *) prog=./bin/ed_${VARIANT}_clock ;;
     esac
 
@@ -438,30 +438,30 @@ for VARIANT in "${VARIANTS[@]}"; do
         # the server listens on the loopback interface only, the clients get the
         # address and the port in the command line
         new_port
-        ./bin/ed_net_server -b 127.0.0.1 -p "$PORT" -c tests/test_fastest.txt -d 0 -T 20 \
+        ./bin/ed_udp_server -b 127.0.0.1 -p "$PORT" -c tests/test_fastest.txt -d 0 -T 20 \
             -l "$OUT_DIR/hand.log" >"$OUT_DIR/hand.out" 2>&1 &
         server=$!
         sleep 0.3
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -i 2 -w 10 >"$OUT_DIR/team2.out" 2>&1 &
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -i 2 -w 10 >"$OUT_DIR/team2.out" 2>&1 &
         t2=$!
         sleep 0.2
-        ./bin/ed_net_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         cl=$!
         # a client works in any directory: it needs no configuration file at all
         here=$PWD
-        (cd / && exec "$here/bin/ed_net_team" -H 127.0.0.1 -p "$PORT" -w 10) >"$OUT_DIR/team1.out" 2>&1 &
+        (cd / && exec "$here/bin/ed_udp_team" -H 127.0.0.1 -p "$PORT" -w 10) >"$OUT_DIR/team1.out" 2>&1 &
         t1=$!
         sleep 0.3
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 2 >"$OUT_DIR/extra.out" 2>&1 # no free team
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 2 >"$OUT_DIR/extra.out" 2>&1 # no free team
         extra=$?
-        ./bin/ed_net_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         dp=$!
         wait "$server"
         code=$?
         wait "$t1" "$t2" "$cl" "$dp" 2>/dev/null
         if [ "$code" -eq 0 ] && [ "$extra" -ne 0 ] && grep -q 'plays team B2' "$OUT_DIR/team2.out" &&
             grep -q 'plays team B1' "$OUT_DIR/team1.out" && grep -q 'already played' "$OUT_DIR/extra.out" &&
-            grep -q "listens on 127.0.0.1:$PORT" "$OUT_DIR/hand.out" && reason=$(common_checks "$OUT_DIR/hand.log"); then
+            grep -q "listens on UDP 127.0.0.1:$PORT" "$OUT_DIR/hand.out" && reason=$(common_checks "$OUT_DIR/hand.log"); then
             pass
         else
             fail "${reason:-server code $code, extra code $extra}"
@@ -469,7 +469,7 @@ for VARIANT in "${VARIANTS[@]}"; do
 
         start "client without a server"
         new_port
-        if ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 1 >/dev/null 2>&1; then
+        if ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 1 >/dev/null 2>&1; then
             fail "the client did not give up"
         else
             pass
@@ -478,11 +478,11 @@ for VARIANT in "${VARIANTS[@]}"; do
         start "client with a wrong port"
         new_port
         wrong=$((PORT + 1))
-        ./bin/ed_net_server -b 127.0.0.1 -p "$PORT" -c tests/test_single_call.txt -d 0 -T 10 \
+        ./bin/ed_udp_server -b 127.0.0.1 -p "$PORT" -c tests/test_single_call.txt -d 0 -T 10 \
             -l "$OUT_DIR/wrong.log" >/dev/null 2>&1 &
         server=$!
         sleep 0.3
-        ./bin/ed_net_team -H 127.0.0.1 -p "$wrong" -w 1 >/dev/null 2>&1
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$wrong" -w 1 >/dev/null 2>&1
         bad=$?
         kill -INT "$server" 2>/dev/null
         wait "$server" 2>/dev/null
@@ -491,24 +491,24 @@ for VARIANT in "${VARIANTS[@]}"; do
         echo "=== Network: observers ==="
         start "observers come and go"
         new_port
-        ./bin/ed_net_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         dp=$!
-        ./bin/ed_net_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         cl=$!
         teams=$(awk '/^\[/{s=$0; next} s=="[TEAMS]" && $0 !~ /^[ \t]*(#|$)/ {n++} END{print n+0}' tests/test_stress.txt)
         tpids=()
         for ((t = 0; t < teams; t++)); do
-            ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+            ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
             tpids+=($!)
         done
-        ./bin/ed_net_monitor -H 127.0.0.1 -p "$PORT" -w 10 -P >"$OUT_DIR/obs1.out" 2>&1 &
+        ./bin/ed_udp_monitor -H 127.0.0.1 -p "$PORT" -w 10 -P >"$OUT_DIR/obs1.out" 2>&1 &
         obs1=$!
-        ./bin/ed_net_server -c tests/test_stress.txt -d 120 -T 20 -p "$PORT" \
+        ./bin/ed_udp_server -c tests/test_stress.txt -d 120 -T 20 -p "$PORT" \
             -l "$OUT_DIR/obs.log" >"$OUT_DIR/obs.out" 2>&1 &
         server=$!
         sleep 1.5
         # a second observer comes while the model is running, the first one leaves
-        ./bin/ed_net_monitor -H 127.0.0.1 -p "$PORT" -w 10 -P >"$OUT_DIR/obs2.out" 2>&1 &
+        ./bin/ed_udp_monitor -H 127.0.0.1 -p "$PORT" -w 10 -P >"$OUT_DIR/obs2.out" 2>&1 &
         obs2=$!
         sleep 0.7
         kill -INT "$obs1"
@@ -524,26 +524,97 @@ for VARIANT in "${VARIANTS[@]}"; do
             fail "${reason:-server code $code, the observers did not see the application}"
         fi
 
+        echo "=== Network: UDP loses, duplicates and does not tell about crashes ==="
+        start "20% of the datagrams are lost"
+        # the same scenario without losses and with 20% lost datagrams (ED_UDP_LOSS makes every
+        # program lose its outgoing datagrams): the reliable channel must give the same result
+        new_port
+        ./run_network.sh -T 20 -p "$PORT" -c tests/test_stress.txt -d 0 -l "$OUT_DIR/clean.log" >/dev/null 2>&1
+        new_port
+        ED_UDP_LOSS=20 ED_UDP_SEED=5 ./run_network.sh -T 30 -p "$PORT" -c tests/test_stress.txt -d 0 \
+            -l "$OUT_DIR/lossy.log" >"$OUT_DIR/lossy.out" 2>&1
+        code=$?
+        stat() { grep -E '^(Calls received|Served|Cancelled|Unserved|Dispatches|Priority escalations):' "$1"; }
+        if [ "$code" -eq 0 ] && reason=$(common_checks "$OUT_DIR/lossy.log") &&
+            [ -n "$(stat "$OUT_DIR/clean.log")" ] && [ "$(stat "$OUT_DIR/clean.log")" = "$(stat "$OUT_DIR/lossy.log")" ] &&
+            grep -Eq 'UDP: [0-9]+ datagrams sent, [1-9][0-9]* of them sent again' "$OUT_DIR/lossy.out"; then
+            pass
+        else
+            fail "${reason:-code $code, the result differs from the run without losses or nothing was sent again}"
+        fi
+
+        start "strangers write to the port"
+        new_port
+        ./run_network.sh -T 20 -p "$PORT" -c tests/test_stress.txt -d 60 -l "$OUT_DIR/noise.log" \
+            >"$OUT_DIR/noise.out" 2>&1 &
+        runner=$!
+        for _ in $(seq 1 20); do
+            sleep 0.2
+            # not our protocol, a datagram of our protocol with a wrong length, and a stray DATA of an unknown session
+            echo "hello, is it a server?" >"/dev/udp/127.0.0.1/$PORT" 2>/dev/null
+            printf 'UD35\x04\x00\x00\x05\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00ab' \
+                >"/dev/udp/127.0.0.1/$PORT" 2>/dev/null
+            printf 'UD35\x04\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00' \
+                >"/dev/udp/127.0.0.1/$PORT" 2>/dev/null
+        done
+        wait "$runner"
+        code=$?
+        if [ "$code" -eq 0 ] && reason=$(common_checks "$OUT_DIR/noise.log"); then
+            pass
+        else
+            fail "${reason:-server code $code}"
+        fi
+
+        start "observer killed, the server notices"
+        # a killed observer sends no CLOSE: the server must find out by the silence (RUDP_TIMEOUT_MS)
+        new_port
+        ./bin/ed_udp_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        dp=$!
+        ./bin/ed_udp_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        cl=$!
+        teams=$(awk '/^\[/{s=$0; next} s=="[TEAMS]" && $0 !~ /^[ \t]*(#|$)/ {n++} END{print n+0}' tests/test_stress.txt)
+        tpids=()
+        for ((t = 0; t < teams; t++)); do
+            ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+            tpids+=($!)
+        done
+        ./bin/ed_udp_monitor -H 127.0.0.1 -p "$PORT" -w 10 -P >/dev/null 2>&1 &
+        victim=$!
+        ./bin/ed_udp_server -c tests/test_stress.txt -d 120 -T 20 -p "$PORT" -l "$OUT_DIR/obskill.log" \
+            >/dev/null 2>&1 &
+        server=$!
+        sleep 1.5
+        kill -9 "$victim" 2>/dev/null
+        wait "$server"
+        code=$?
+        wait "$dp" "$cl" "${tpids[@]}" 2>/dev/null
+        if [ "$code" -eq 0 ] && grep -q 'OBSERVER LEFT' "$OUT_DIR/obskill.log" &&
+            reason=$(common_checks "$OUT_DIR/obskill.log"); then
+            pass
+        else
+            fail "${reason:-server code $code, the killed observer was not noticed}"
+        fi
+
         echo "=== Network: a client that is killed and started again ==="
         start "team client restarted, run goes on"
         new_port
-        ./bin/ed_net_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_dispatcher -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         dp=$!
-        ./bin/ed_net_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
+        ./bin/ed_udp_callers -H 127.0.0.1 -p "$PORT" -w 10 >/dev/null 2>&1 &
         cl=$!
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 10 -i 1 >/dev/null 2>&1 &
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 -i 1 >/dev/null 2>&1 &
         victim=$!
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 10 -i 2 >/dev/null 2>&1 &
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 -i 2 >/dev/null 2>&1 &
         t2=$!
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 10 -i 3 >/dev/null 2>&1 &
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 -i 3 >/dev/null 2>&1 &
         t3=$!
-        ./bin/ed_net_server -c tests/test_stress.txt -d 120 -p "$PORT" \
+        ./bin/ed_udp_server -c tests/test_stress.txt -d 120 -p "$PORT" \
             -l "$OUT_DIR/again.log" >"$OUT_DIR/again.out" 2>&1 &
         server=$!
         sleep 1.5
         kill -9 "$victim" 2>/dev/null
         sleep 1.5
-        ./bin/ed_net_team -H 127.0.0.1 -p "$PORT" -w 10 -i 1 >/dev/null 2>&1 &
+        ./bin/ed_udp_team -H 127.0.0.1 -p "$PORT" -w 10 -i 1 >/dev/null 2>&1 &
         back=$!
         wait "$server"
         code=$?
@@ -564,20 +635,20 @@ for VARIANT in "${VARIANTS[@]}"; do
         runner=$!
         server=""
         for _ in $(seq 1 50); do
-            server=$(pgrep -f "ed_net_server .*-p $PORT" | head -1)
+            server=$(pgrep -f "ed_udp_server .*-p $PORT" | head -1)
             [ -n "$server" ] && break
             sleep 0.1
         done
         sleep 1.5
         kill -9 "$server" 2>/dev/null
         sleep 2
-        left=$(pgrep -cf "ed_net_(team|dispatcher|callers|monitor) .*-p $PORT" || true)
+        left=$(pgrep -cf "ed_udp_(team|dispatcher|callers|monitor) .*-p $PORT" || true)
         wait "$runner" 2>/dev/null
         if [ "${left:-0}" -eq 0 ] && grep -q 'connection to the server is gone' "$OUT_DIR/gone.out"; then
             pass
         else
             fail "$left client(s) stayed alive without the server"
-            pkill -9 -f "ed_net_.* -p $PORT" 2>/dev/null
+            pkill -9 -f "ed_udp_.* -p $PORT" 2>/dev/null
         fi
 
         start "server shutdown ends the clients"
@@ -586,7 +657,7 @@ for VARIANT in "${VARIANTS[@]}"; do
             -l "$OUT_DIR/bye.log" >"$OUT_DIR/bye.out" 2>&1
         code=$?
         sleep 0.5
-        left=$(pgrep -cf "ed_net_.* -p $PORT" || true)
+        left=$(pgrep -cf "ed_udp_.* -p $PORT" || true)
         if [ "$code" -eq 0 ] && [ "${left:-0}" -eq 0 ] &&
             [ "$(grep -c 'the shift is over, exiting' "$OUT_DIR/bye.out")" -ge 5 ]; then
             pass
@@ -596,12 +667,12 @@ for VARIANT in "${VARIANTS[@]}"; do
 
         echo "=== Network: command line of the clients ==="
         for client in dispatcher team callers monitor; do
-            start "-h of ed_net_$client"
-            if ./bin/ed_net_$client -h >/dev/null 2>&1; then pass; else fail "-h must exit with 0"; fi
+            start "-h of ed_udp_$client"
+            if ./bin/ed_udp_$client -h >/dev/null 2>&1; then pass; else fail "-h must exit with 0"; fi
         done
 
-        start "ed_net_monitor -p abc"
-        if ./bin/ed_net_monitor -p abc -w 1 >/dev/null 2>&1; then fail "a wrong port was accepted"; else pass; fi
+        start "ed_udp_monitor -p abc"
+        if ./bin/ed_udp_monitor -p abc -w 1 >/dev/null 2>&1; then fail "a wrong port was accepted"; else pass; fi
     fi
 done
 

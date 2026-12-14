@@ -1,10 +1,10 @@
-# Emergency Dispatch Simulator - homework 4 (network), variant 35
+# Emergency Dispatch Simulator - homework 5 (network over UDP), variant 35
 #
-#   bin/ed_net_server     - TCP server: clock, event queue, router of the messages
-#   bin/ed_net_dispatcher - client: the dispatcher
-#   bin/ed_net_team       - client: one team (started as many times as there are teams)
-#   bin/ed_net_callers    - client: the family of all calls
-#   bin/ed_net_monitor    - observer client: the integrated view of the application
+#   bin/ed_udp_server     - UDP server: clock, event queue, router of the messages
+#   bin/ed_udp_dispatcher - client: the dispatcher
+#   bin/ed_udp_team       - client: one team (started as many times as there are teams)
+#   bin/ed_udp_callers    - client: the family of all calls
+#   bin/ed_udp_monitor    - observer client: the integrated view of the application
 #
 # The programs of homework 3 are still built, the network version reuses their
 # simulation logic:
@@ -37,7 +37,7 @@ FORK_NAMED_SRC   := $(CORE) ipc_shm.c sem_named.c main_server.c
 FORK_UNNAMED_SRC := $(CORE) ipc_shm.c sem_unnamed.c main_server.c
 SHM_SRC          := $(CORE) ipc_shm.c sem_named.c
 MQ_SRC           := $(CORE) ipc_mq.c sem_named.c
-NET_SRC          := $(CORE_NET) net.c ipc_net.c
+NET_SRC          := $(CORE_NET) net.c rudp.c ipc_net.c
 
 FORK_NAMED_DEF   := -DIPC_FORK -DSEM_NAMED
 FORK_UNNAMED_DEF := -DIPC_FORK -DSEM_UNNAMED
@@ -50,8 +50,8 @@ ROLE_dispatcher := ROLE_DISPATCHER
 ROLE_team       := ROLE_TEAM
 ROLE_callers    := ROLE_CALLERS
 
-PROGRAMS := $(BIN_DIR)/ed_net_server $(addprefix $(BIN_DIR)/ed_net_,$(CLIENTS)) \
-            $(BIN_DIR)/ed_net_monitor \
+PROGRAMS := $(BIN_DIR)/ed_udp_server $(addprefix $(BIN_DIR)/ed_udp_,$(CLIENTS)) \
+            $(BIN_DIR)/ed_udp_monitor \
             $(BIN_DIR)/ed_fork_named $(BIN_DIR)/ed_fork_unnamed \
             $(BIN_DIR)/ed_shm_clock $(addprefix $(BIN_DIR)/ed_shm_,$(CLIENTS)) \
             $(BIN_DIR)/ed_mq_clock $(addprefix $(BIN_DIR)/ed_mq_,$(CLIENTS))
@@ -79,12 +79,12 @@ $(BIN_DIR)/ed_mq_clock: $(call objs,mq,$(MQ_SRC) main_server.c)
 	@mkdir -p $(BIN_DIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-# the network version: TCP sockets only, no -lrt and no -pthread are needed
-$(BIN_DIR)/ed_net_server: $(call objs,net,$(NET_SRC) main_server.c)
+# the network version: UDP sockets only, no -lrt and no -pthread are needed
+$(BIN_DIR)/ed_udp_server: $(call objs,net,$(NET_SRC) main_server.c)
 	@mkdir -p $(BIN_DIR)
 	$(CC) -o $@ $^
 
-$(BIN_DIR)/ed_net_monitor: $(call objs,net,$(NET_SRC) main_monitor.c)
+$(BIN_DIR)/ed_udp_monitor: $(call objs,net,$(NET_SRC) main_monitor.c)
 	@mkdir -p $(BIN_DIR)
 	$(CC) -o $@ $^
 
@@ -98,7 +98,7 @@ $(BIN_DIR)/ed_mq_$(1): $(call objs,mq,$(MQ_SRC)) $(BUILD_DIR)/mq/client_$(1).o
 	@mkdir -p $(BIN_DIR)
 	$$(CC) -o $$@ $$^ $$(LDLIBS)
 
-$(BIN_DIR)/ed_net_$(1): $(call objs,net,$(NET_SRC)) $(BUILD_DIR)/net/client_$(1).o
+$(BIN_DIR)/ed_udp_$(1): $(call objs,net,$(NET_SRC)) $(BUILD_DIR)/net/client_$(1).o
 	@mkdir -p $(BIN_DIR)
 	$$(CC) -o $$@ $$^
 

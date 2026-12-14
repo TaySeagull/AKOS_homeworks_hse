@@ -7,12 +7,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
-
-#define NET_MAGIC 0x45443335u   // "ED35": variant 35, homework 4
-#define NET_VERSION 1           // version of the protocol
+#define NET_MAGIC 0x45443335u   // "ED35": variant 35
+#define NET_VERSION 2           // version of the protocol (2 = homework 5, frames travel over UDP)
 #define NET_HEADER_LEN 18       // bytes of the header above
 #define NET_FRAME_MAX 16384     // the longest frame (a whole state fits in it)
-#define NET_DEFAULT_PORT 5035   // default TCP port of the server
+#define NET_DEFAULT_PORT 5035   // default UDP port of the server
 #define NET_HOST_LEN 64         // max length of a host name / address
 #define NET_ADDR_LEN 80         // max length of the text "address:port"
 #define NET_CTRL_STOP 1     // SIGINT / SIGTERM
@@ -86,7 +85,7 @@ typedef struct
 
 /**
  * @struct NetInput
- * @brief Bytes of one connection that do not form a whole frame yet
+ * @brief Bytes of one channel that do not form a whole frame yet
  */
 typedef struct
 {
@@ -95,46 +94,12 @@ typedef struct
 } NetInput;
 
 
-// SOCKETS
-
-
-// Creates a listening socket
-int net_listen(const char *bind_host, int port, int backlog);
-
-// Connects to the server, repeats while the server is not there yet
-int net_connect(const char *host, int port, int wait_seconds);
-
-// Accepts a connection on a listening socket
-int net_accept(int listen_fd);
-
-// Switches the descriptor to (non)blocking mode
-int net_set_nonblocking(int fd, int on);
-
-// Sends small frames at once instead of waiting for more data (TCP_NODELAY)
-void net_no_delay(int fd);
-
-// Text "address:port" of the local / remote end of a socket
-void net_local_name(int fd, char *buf, size_t size);
-void net_peer_name(int fd, char *buf, size_t size);
-
 // FRAMES
-
-// Writes a whole frame (blocking descriptor
-int net_write_frame(int fd, int kind, int flags, int dest_kind, int dest_idx,
-    const unsigned char *payload, size_t length);
+// The frames are written into the reliable channel of rudp.h, see rudp_write_frame() and rudp_read_frame()
 
 // Builds the bytes of a frame in a buffer
 size_t net_build_frame(unsigned char *buf, size_t size, int kind, int flags,
     int dest_kind, int dest_idx, const unsigned char *payload, size_t length);
-
-// Reads one frame from a blocking descriptor
-int net_read_frame(int fd, NetInput *input, NetFrame *frame);
-
-// Writes len bytes, repeats after EINTR and after a partial write
-int net_write_all(int fd, const unsigned char *buf, size_t length);
-
-// Reads everything that is in the socket now
-int net_feed(NetInput *input, int fd);
 
 // Takes the next whole frame out of the buffer
 int net_take(NetInput *input, NetFrame *frame);

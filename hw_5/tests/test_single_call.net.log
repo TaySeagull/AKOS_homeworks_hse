@@ -1,6 +1,6 @@
-[00:00] {CLK } CLIENT CONNECTED: dispatcher from 127.0.0.1:34850 (pid 38845)
-[00:00] {CLK } CLIENT CONNECTED: team B1 from 127.0.0.1:34864 (pid 38846)
-[00:00] {CLK } CLIENT CONNECTED: callers from 127.0.0.1:34874 (pid 38847)
+[00:00] {CLK } CLIENT CONNECTED: dispatcher from 127.0.0.1:57825 (pid 73182)
+[00:00] {CLK } CLIENT CONNECTED: team B1 from 127.0.0.1:53163 (pid 73183)
+[00:00] {CLK } CLIENT CONNECTED: callers from 127.0.0.1:46767 (pid 73184)
 [00:00] {CLK } SHIFT STARTED: districts=2 teams=1 calls=1; processes: clock, dispatcher, 1 teams, 1 callers client for all calls
 [00:00] {C001} CALL #001 ARRIVED: district=NORTH (x=1, y=1) priority=1 spec=MEDIC service=5 min max_wait=20 min
 [00:00] {DSP } DISPATCH: CALL #001 priority=1 spec=MEDIC waited 0 min -> B1 (NEAREST strategy)
@@ -29,4 +29,4 @@ Average service: 5.00 min/call
 Simulation end: 7 min
 Processed events: 4
 Invariant violations: 0
-Processes: 4 (TCP client-server, server listens on 0.0.0.0:5609)
+Processes: 4 (UDP client-server, server listens on 0.0.0.0:5609)
